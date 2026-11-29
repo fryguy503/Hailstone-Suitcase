@@ -129,7 +129,7 @@ function Runtime.new(api, ui, owner)
     end
     for _, blocked in ipairs(blockedWindows) do
       local open = ownerCall("window_state", blocked[1])
-      if open == nil and blocked[1] == QUANTITY_WINDOW then open = windows.Shown(QUANTITY_WINDOW) end
+      if type(open) ~= "boolean" then return "Suitcase can't verify window state. The Window TLO is required to swap sets." end
       if open then return blocked[2] end
     end
   end

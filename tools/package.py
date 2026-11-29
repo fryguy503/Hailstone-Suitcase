@@ -22,7 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", type=Path, default=root.parent / "hailstone-client")
     parser.add_argument("--out", type=Path, default=root / "dist")
-    parser.add_argument("--version", default="0.1.4")
+    parser.add_argument("--version", default="0.1.5")
     args = parser.parse_args()
     packager = args.client / "tools" / "make_addon.py"
     if not packager.is_file():
@@ -38,6 +38,7 @@ def main():
                 sys.executable, str(packager), "--kind", "script", "--name", "suitcase",
                 "--version", args.version, "--min-client", "0.7.3-beta", "--autoload",
                 "--caps", "read,ui,actions,commands", "--author", "Fryguy",
+                "--required-tlos", "Window", "--suggested-tlos", "Me",
                 "--description", "Save and swap sets of worn gear from your bags.",
                 "--dir", str(staging), "--out", str(args.out),
             ],

@@ -83,7 +83,10 @@ local function fixture()
     GetIO = function() return {shift = f.shift} end,
   }, {
     player_state = function() return f.player end,
-    window_state = function(name) return f.windows[name] == true end,
+    window_state = function(name)
+      if name == f.unavailableWindow then return nil end
+      return f.windows[name] == true
+    end,
     report_result = function(message) f.messages[#f.messages + 1] = message end,
     item_configurations = function(positions)
       if not f.configurations then return nil end
@@ -142,6 +145,18 @@ busy.revision = busy.revision + 1
 busy.pulse()
 assert(not busy.runtime.status().running and busy.runtime.status().error and busy.clicks == 1)
 assert(busy.messages[1]:match("no longer matches"))
+
+local unavailable = fixture()
+unavailable.unavailableWindow = "QuantityWnd"
+local started, why = unavailable.runtime.start(unavailable.plan())
+assert(not started and why:match("Window TLO") and unavailable.clicks == 0)
+unavailable.unavailableWindow = nil
+assert(unavailable.runtime.start(unavailable.plan()))
+unavailable.pulse()
+unavailable.unavailableWindow = "ConfirmationDialogBox"
+unavailable.pulse()
+assert(not unavailable.runtime.status().running and unavailable.runtime.status().error and unavailable.clicks == 1)
+assert(unavailable.messages[1]:match("Window TLO"))
 
 local attune = fixture()
 attune.confirmAttune = true
