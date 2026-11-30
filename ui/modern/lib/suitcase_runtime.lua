@@ -18,6 +18,9 @@ local blockedWindows = {
   {"BazaarConfirmationWnd", "Resolve the open purchase first."},
   {"RespawnWnd", "Finish respawning first."},
 }
+local blockedNames = {}
+for index, blocked in ipairs(blockedWindows) do blockedNames[index] = blocked[1] end
+local UNKNOWN_WINDOW_STATE = "Suitcase can't verify window state. The Window TLO is required to swap sets."
 
 local function sameItem(expected, actual, exact)
   if not expected or not actual then return not expected and not actual end
@@ -56,13 +59,22 @@ function Runtime.new(api, ui, owner)
     if ok then return value end
   end
 
-  function instance.snapshot(refresh)
+  local function cursorItem()
+    return inventory.Item(inventory.CursorSlot or 33)
+  end
+
+  local function readSnapshot(refresh, swap)
     if not api.session.InGame() or not inventory.AllItems then return nil end
     local character = api.character.Name()
-    local revision = inventory.ItemsRevision()
-    if not refresh and cached and cached.character == character and cached.revision == revision then return cached end
+    local revision = inventory.ItemsRevision and inventory.ItemsRevision()
+    local previous = swap and swap.snapshot or cached
+    if not refresh and previous and type(character) == "string" and character ~= "" and math.type(revision) == "integer" and
+        previous.character == character and previous.revision == revision then return previous end
 
-    local rows, occupied, places, worn, carried = {}, {}, {}, {}, {}
+    local watched = swap and swap.watched
+    local occupied, places = {}, {}
+    local rows, worn, carried
+    if not watched then rows, worn, carried = {}, {}, {} end
     local wearables, positions = {}, {}
     local firstBag, lastBag = inventory.FirstBagSlot or 23, inventory.LastBagSlot or 32
     local _, capacity = inventory.InventorySpace()
@@ -71,17 +83,18 @@ function Runtime.new(api, ui, owner)
       if row.where == "worn" or row.where == "carried" then
         row.sub = row.sub or -1
         row.place = row.place or placeKey(row.slot, row.sub)
-        rows[#rows + 1], occupied[row.place] = row, row
-        if row.where == "worn" or (row.item.equipSlots or 0) ~= 0 then
-          positions[#positions + 1], wearables[#wearables + 1] = {slot = row.slot, sub = row.sub}, row.item
-        end
-        if row.where == "worn" then
-          worn[row.slot] = row.item
-        else
-          carried[#carried + 1] = row
-          if capacity and row.sub < 0 and (row.item.bagSlots or 0) > 0 then
-            generalSlots = generalSlots - row.item.bagSlots + 1
+        if not watched or watched[row.place] then
+          occupied[row.place] = row
+          if row.where == "worn" or (row.item.equipSlots or 0) ~= 0 then
+            positions[#positions + 1], wearables[#wearables + 1] = {slot = row.slot, sub = row.sub}, row.item
           end
+        end
+        if not watched then
+          rows[#rows + 1] = row
+          if row.where == "worn" then worn[row.slot] = row.item else carried[#carried + 1] = row end
+        end
+        if row.where == "carried" and capacity and row.sub < 0 and (row.item.bagSlots or 0) > 0 then
+          generalSlots = generalSlots - row.item.bagSlots + 1
         end
       end
     end
@@ -96,6 +109,7 @@ function Runtime.new(api, ui, owner)
 
     local function recordPlace(slot, sub, bag, where)
       local key = placeKey(slot, sub)
+      if watched and not watched[key] then return end
       local row = occupied[key]
       places[key] = {slot = slot, sub = sub, place = key, bag = bag, where = where, item = row and row.item}
     end
@@ -107,14 +121,21 @@ function Runtime.new(api, ui, owner)
       recordPlace(slot, -1, nil, "carried")
       for sub = 0, (bag and bag.bagSlots or 0) - 1 do recordPlace(slot, sub, bag, "carried") end
     end
-    cached = {character = character, revision = revision, rows = rows, places = places,
-      worn = worn, carried = carried, cursor = inventory.Item(inventory.CursorSlot or 33),
-      dualWield = ownerCall("dual_wield")}
-    return cached
+    local dualWield = not watched and ownerCall("dual_wield")
+    local current = {character = character, revision = revision, rows = rows, places = places,
+      worn = worn, carried = carried, cursor = cursorItem(), dualWield = dualWield}
+    -- Only the full view can seed planner previews or save the equipped set.
+    if swap then swap.snapshot = current else cached = current end
+    return current, true
   end
 
-  local function cursorItem()
-    return inventory.Item(inventory.CursorSlot or 33)
+  function instance.snapshot(refresh)
+    local current = readSnapshot(refresh)
+    return current
+  end
+
+  function instance.release_snapshot()
+    if not job then cached = nil end
   end
 
   local function blockReason(player)
@@ -127,9 +148,16 @@ function Runtime.new(api, ui, owner)
         (api.cursor.Coin and api.cursor.Coin() ~= nil)) then
       return "Clear your cursor first."
     end
+    local blocker = ownerCall("window_blocker", blockedNames)
+    if blocker ~= nil then
+      if blocker == 0 then return nil end
+      local blocked = math.type(blocker) == "integer" and blockedWindows[blocker]
+      return blocked and blocked[2] or UNKNOWN_WINDOW_STATE
+    end
+    -- Older bridge endpoints can still verify each required window individually.
     for _, blocked in ipairs(blockedWindows) do
       local open = ownerCall("window_state", blocked[1])
-      if type(open) ~= "boolean" then return "Suitcase can't verify window state. The Window TLO is required to swap sets." end
+      if type(open) ~= "boolean" then return UNKNOWN_WINDOW_STATE end
       if open then return blocked[2] end
     end
   end
@@ -147,10 +175,19 @@ function Runtime.new(api, ui, owner)
     finish(message, true)
   end
 
+  function instance.running()
+    return job ~= nil
+  end
+
   function instance.status()
     if not job then return result end
-    return {running = true, done = job.done, total = #job.steps, paused = job.waitModifier ~= nil,
-      message = job.waitModifier and "Release Ctrl or Shift to continue." or "Swapping equipment…"}
+    local paused = job.waitModifier ~= nil
+    local total = #job.steps
+    if not job.status or job.status.done ~= job.done or job.status.total ~= total or job.status.paused ~= paused then
+      job.status = {running = true, done = job.done, total = total, paused = paused,
+        message = paused and "Release Ctrl or Shift to continue." or "Swapping equipment…"}
+    end
+    return job.status
   end
 
   function instance.cancel(reason)
@@ -162,7 +199,7 @@ function Runtime.new(api, ui, owner)
     result = {running = false, done = 0, total = 0}
   end
 
-  function instance.start(plan, name)
+  function instance.start(plan, name, planningSnapshot)
     if job then return false, "A swap is already in progress." end
     local player = ownerCall("player_state")
     local why = blockReason(player)
@@ -171,7 +208,10 @@ function Runtime.new(api, ui, owner)
     if not plan or plan.blocked or plan.problem or not plan.steps or #plan.steps == 0 then
       return false, plan and plan.problem or "There are no moves to perform."
     end
-    local snapshot = instance.snapshot(true)
+    -- The UI plans and starts synchronously. Reuse only that exact cached view,
+    -- with the inventory revision and character checked again after the guards.
+    local reuse = planningSnapshot ~= nil and planningSnapshot == cached
+    local snapshot = readSnapshot(not reuse)
     if not snapshot then return false, "Inventory is unavailable." end
     local expected = {}
     for _, step in ipairs(plan.steps) do
@@ -183,7 +223,14 @@ function Runtime.new(api, ui, owner)
       local place = placeKey(slot)
       if detail.target ~= nil and not expected[place] then expected[place] = {item = detail.current} end
     end
-    job = {steps = plan.steps, player = player, expected = expected, done = 0, nextAt = ui.GetTime(), name = name}
+    local watched = {}
+    for place in pairs(expected) do
+      watched[place] = true
+      local at = snapshot.places[place]
+      if at and at.sub >= 0 then watched[placeKey(at.slot)] = true end
+    end
+    job = {steps = plan.steps, player = player, expected = expected, watched = watched, snapshot = snapshot,
+      done = 0, nextAt = ui.GetTime(), name = name}
     return true
   end
 
@@ -216,7 +263,7 @@ function Runtime.new(api, ui, owner)
 
     local pending = job.pending
     if pending then job.expected[pending.place].item = pending.after end
-    local snapshot = instance.snapshot()
+    local snapshot, fresh = readSnapshot(false, job)
     if not snapshot then return stop("Inventory is unavailable.") end
     for place, expected in pairs(job.expected) do
       local actual = snapshot.places[place]
@@ -224,7 +271,8 @@ function Runtime.new(api, ui, owner)
         return stop("The inventory no longer matches the swap plan.")
       end
     end
-    local held = cursorItem()
+    local held = snapshot.cursor
+    if not fresh then held = cursorItem() end
     if pending then
       if not sameItem(pending.cursorAfter, held, false) then return stop("The cursor item changed unexpectedly.") end
       job.done, job.pending = job.done + 1, nil

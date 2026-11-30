@@ -10,12 +10,22 @@ local hs = {
   ui_function = function(name, fn) functions[name] = fn end,
   menu = function(label, command) assert(label == "Suitcase" and command == "/suitcase") end,
 }
-local inventory = {}
+local inventory, windowStates = {}, {}
+local reads = {}
 local mq = {
   configDir = "config",
   bind = function(command, fn) binds[command] = fn end,
   pickle = function(path, data) files[path] = data end,
-  TLO = {Me = {Inventory = function(slot) return inventory[slot] end}},
+  TLO = {
+    Me = {Inventory = function(slot) return inventory[slot] end},
+    Window = function(name)
+      reads[#reads + 1] = name
+      return {Open = function()
+        if windowStates[name] == "denied" then error("Window unavailable") end
+        return windowStates[name]
+      end}
+    end,
+  },
 }
 local env = setmetatable({
   require = function(name) return name == "mq" and mq or hs end,
@@ -94,4 +104,40 @@ assert(not functions.profile_state())
 assert(not functions.inspect_saved(100))
 binds["/suitcase"]()
 assert(lastChat:find("Enter the world", 1, true))
+
+local windows = {"CastingWindow", "TradeWnd", "BigBankWnd"}
+windowStates.CastingWindow, windowStates.TradeWnd, windowStates.BigBankWnd = false, false, false
+assert(functions.window_blocker(windows) == 0 and table.concat(reads, " ") == table.concat(windows, " "))
+reads, windowStates.TradeWnd = {}, true
+assert(functions.window_blocker(windows) == 2 and #reads == 2 and reads[2] == "TradeWnd")
+reads, windowStates.TradeWnd = {}, nil
+assert(functions.window_blocker(windows) == -1 and #reads == 2)
+windowStates.TradeWnd = "denied"
+assert(functions.window_blocker(windows) == -1 and functions.window_blocker({}) == -1)
+
+assert(functions.poll_state(key) == 0)
+player.in_zone = true
+local first = functions.poll_state(key)
+assert(first.key == key and first.invalid, "initial poll must reload the profile even if the prior UI key matches")
+assert(functions.poll_state(key) == false, "idle must use a scalar response")
+assert(functions.save_profile(key, {sets = {{name = "Tank"}}}))
+binds["/suit"]("@1")
+binds["/suitcase"]()
+local pending = functions.poll_state(key)
+assert(pending.key == nil and pending.requests[1] == "@1" and pending.requests[2] == "")
+assert(functions.poll_state(key) == false)
+binds["/equipset"]("Tank")
+player.spawn_id = 51
+assert(functions.poll_state(key) == false, "requests from the old spawn expire")
+player.spawn_id = 50
+assert(functions.poll_state(key) == false)
+server.port = 6000
+local different = functions.poll_state(key)
+assert(different.key ~= key and not different.data)
+server.port = 5999
+assert(functions.poll_state(different.key).data.sets[1].name == "Tank")
+
+assert(loadfile("init.lua", "t", env))()
+assert(functions.poll_state(key).data.sets[1].name == "Tank", "UI reattaches after same-character script reload")
+assert(functions.poll_state(key) == false)
 print("Suitcase character profiles, item fingerprints, and all three slash aliases passed.")

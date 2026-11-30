@@ -4,6 +4,9 @@ local P = {}
 local FIRST_WORN, LAST_WORN = 0, 22
 local PRIMARY, SECONDARY, RANGE, AMMO = 13, 14, 11, 22
 local FIRST_PACK, LAST_PACK = 23, 32
+local empty = {}
+local placeKeys = {}
+for slot = FIRST_WORN, LAST_PACK do placeKeys[slot] = "i:" .. slot end
 
 local function serial(item)
   local value = item and item.serial
@@ -27,7 +30,7 @@ function P.sameItem(expected, observed, exact)
 end
 
 local function wornPlace(slot)
-  return "i:" .. slot
+  return placeKeys[slot] or ("i:" .. slot)
 end
 
 local function placeOf(row)
@@ -36,18 +39,25 @@ local function placeOf(row)
   return row.sub and row.sub >= 0 and (top .. ":" .. row.sub) or top
 end
 
-local function record(snapshot)
-  local source = {rows = {}, places = {}, items = {}, witnesses = {}, storage = {}}
+-- Prepared inventory is shared by display plans for a single snapshot. Planning only reads it.
+function P.prepare(snapshot)
+  local source = {rows = {}, byId = {}, places = {}, items = {}, witnesses = {}, storage = {}}
   for slot = FIRST_WORN, LAST_WORN do
     source.places[wornPlace(slot)] = {slot = slot, sub = -1}
   end
-  for key, at in pairs(snapshot.places or {}) do
+  for key, at in pairs(snapshot.places or empty) do
     source.places[key] = {slot = at.slot, sub = at.sub or -1, bag = at.bag, item = at.item}
   end
-  for _, row in ipairs(snapshot.rows or {}) do
+  for _, row in ipairs(snapshot.rows or empty) do
     if row.item and not row.stale and (row.where == "worn" or row.where == "carried") then
       local key = placeOf(row)
       source.rows[#source.rows + 1] = row
+      local id = row.item.id
+      if id ~= nil and id == id then
+        local matches = source.byId[id]
+        if not matches then matches = {}; source.byId[id] = matches end
+        matches[#matches + 1] = row
+      end
       source.items[key] = row.item
       source.places[key] = source.places[key] or {slot = row.slot, sub = row.sub or -1}
       if row.where == "carried" and row.sub and row.sub >= 0 then
@@ -159,12 +169,13 @@ function P.resolve(rows, target, wornSlot)
   end
 end
 
-local function resolveSet(rows, targets)
+local function resolveSet(source, targets)
   local found, resolved, reserved = {}, {}, {}
   for slot = FIRST_WORN, LAST_WORN do
     local target = targets[slot]
     if type(target) == "table" then
-      found[slot] = candidates(rows, target, slot)
+      local matches = target.id == nil and source.rows or source.byId[target.id]
+      found[slot] = candidates(matches or empty, target, slot)
     end
   end
   -- Reserve originals, verified replacements, and no-move worn matches before considering displaced identities.
@@ -270,7 +281,7 @@ local function fitsBag(at, item, witnesses)
   end
   -- Older clients omit container metadata. Existing contents bound capacity and rule out special bags.
   local sized, notQuiver, notThrowingBag, notTradeskillBag = false, false, false, false
-  for _, witness in ipairs(witnesses or {}) do
+  for _, witness in ipairs(witnesses or empty) do
     sized = sized or (type(witness.size) == "number" and witness.size >= item.size)
     notQuiver = notQuiver or (witness.type ~= nil and witness.type ~= 27 and witness.type ~= 43)
     notThrowingBag = notThrowingBag or (witness.type ~= nil and witness.type ~= 19)
@@ -298,7 +309,7 @@ local function findStorage(source, actual, item, preferred)
       local capacity = math.huge
       if at.sub >= 0 then
         capacity = at.bag and at.bag.bagSize or 0
-        for _, witness in ipairs(source.witnesses[at.slot] or {}) do
+        for _, witness in ipairs(source.witnesses[at.slot] or empty) do
           capacity = math.max(capacity, witness.size or 0)
         end
       end
@@ -387,10 +398,10 @@ local function draft(source, destination, targetFor, dualWield, preferSource)
   end
 end
 
-function P.plan(snapshot, targets)
-  snapshot, targets = snapshot or {}, targets or {}
-  local source = record(snapshot)
-  local resolved = resolveSet(source.rows, targets)
+function P.plan(snapshot, targets, prepared)
+  snapshot, targets = snapshot or empty, targets or empty
+  local source = prepared or P.prepare(snapshot)
+  local resolved = resolveSet(source, targets)
   local result = {steps = {}, slots = {}, changes = 0, blocked = false}
   local destination, targetFor = {}, {}
   local function reject(slot, status, message)

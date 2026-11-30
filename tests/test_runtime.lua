@@ -14,6 +14,7 @@ end
 
 local function fixture()
   local f = {time = 1, revision = 1, messages = {}, windows = {}, clicks = 0,
+    snapshotReads = 0, cursorReads = 0, blockerCalls = 0, windowCalls = 0, configurationRequests = {},
     player = {name = "Tester", zone_id = 1, spawn_id = 100, cur_hp = 100, in_zone = true},
     gear = {["i:23"] = item(90, "Pack", {bagSlots = 3}), ["i:2"] = item(1, "Old Helmet"),
       ["i:23:0"] = item(2, "New Helmet")}}
@@ -26,6 +27,7 @@ local function fixture()
 
   local inventory = {
     AllItems = function()
+      f.snapshotReads = f.snapshotReads + 1
       local rows = {{where = "bank", slot = 0, item = item(5, "Bank Only"), place = "b:0"}}
       for place, held in pairs(f.gear) do
         local slot, sub = place:match("i:(%d+):?(%d*)")
@@ -42,6 +44,7 @@ local function fixture()
     InventorySpace = function() return 2, 6 end,
     ItemsRevision = function() return f.revision end,
     Item = function(slot, sub)
+      if slot == 33 then f.cursorReads = f.cursorReads + 1 end
       local held = f.gear[key(slot, sub)]
       if held then return {id = held.id, name = held.name, count = held.count} end
     end,
@@ -83,12 +86,28 @@ local function fixture()
     GetIO = function() return {shift = f.shift} end,
   }, {
     player_state = function() return f.player end,
+    window_blocker = function(names)
+      if not f.useBatch then return nil end
+      f.blockerCalls = f.blockerCalls + 1
+      assert(#names == 12 and names[1] == "CastingWindow" and names[12] == "RespawnWnd")
+      if f.onWindowCheck then f.onWindowCheck() end
+      if f.invalidBlocker then return f.invalidBlocker end
+      for index, name in ipairs(names) do
+        if name == f.unavailableWindow then return -1 end
+        if f.windows[name] then return index end
+      end
+      return 0
+    end,
     window_state = function(name)
+      f.windowCalls = f.windowCalls + 1
       if name == f.unavailableWindow then return nil end
       return f.windows[name] == true
     end,
     report_result = function(message) f.messages[#f.messages + 1] = message end,
     item_configurations = function(positions)
+      local requested = {}
+      for _, position in ipairs(positions) do requested[key(position.slot, position.sub)] = true end
+      f.configurationRequests[#f.configurationRequests + 1] = requested
       if not f.configurations then return nil end
       local result = {}
       for index, position in ipairs(positions) do
@@ -127,6 +146,48 @@ assert(complete.gear["i:23:0"].name == "Old Helmet" and not complete.gear["i:33"
 assert(not complete.runtime.status().running and complete.runtime.status().done == 3)
 assert(complete.messages[1] == "Equipped Test Set.")
 
+local batched = fixture()
+batched.useBatch = true
+local planningSnapshot = batched.runtime.snapshot(true)
+assert(batched.runtime.start(batched.plan(), "Test Set", planningSnapshot))
+assert(batched.snapshotReads == 1 and batched.blockerCalls == 1 and batched.windowCalls == 0)
+assert(batched.runtime.running())
+local progress = batched.runtime.status()
+assert(progress == batched.runtime.status() and progress.done == 0)
+batched.runtime.release_snapshot()
+assert(batched.runtime.snapshot() == planningSnapshot, "the active job retains its inventory cache")
+batched.pulse()
+local readsAfterClick = batched.cursorReads
+batched.pulse()
+assert(batched.cursorReads == readsAfterClick + 1, "a fresh snapshot already has the current cursor item")
+assert(batched.runtime.status() ~= progress and batched.runtime.status().done == 1 and progress.done == 0)
+batched.pulse(2)
+assert(batched.clicks == 3 and not batched.runtime.running() and batched.runtime.status().done == 3)
+assert(batched.blockerCalls == 5 and batched.windowCalls == 0, "every due step and final acknowledgment verify windows")
+local completedSnapshot = batched.runtime.snapshot()
+batched.runtime.release_snapshot()
+assert(completedSnapshot ~= batched.runtime.snapshot(), "an idle window can discard the cached inventory")
+
+local changedDuringStart = fixture()
+changedDuringStart.useBatch = true
+local previousSnapshot = changedDuringStart.runtime.snapshot(true)
+local previousPlan = changedDuringStart.plan()
+changedDuringStart.onWindowCheck = function()
+  changedDuringStart.gear["i:23:0"].serial = "replacement"
+  changedDuringStart.revision = changedDuringStart.revision + 1
+  changedDuringStart.onWindowCheck = nil
+end
+assert(changedDuringStart.runtime.start(previousPlan, "Test Set", previousSnapshot))
+assert(changedDuringStart.snapshotReads == 2, "a revision changed during the start guards warrants a fresh read")
+changedDuringStart.pulse()
+assert(changedDuringStart.clicks == 0 and changedDuringStart.runtime.status().error)
+
+local noRevision = fixture()
+noRevision.revision = nil
+local untracked = noRevision.runtime.snapshot(true)
+assert(noRevision.runtime.start(noRevision.plan(), "Test Set", untracked) and noRevision.snapshotReads == 3,
+  "an unavailable revision cannot authorize reuse")
+
 local busy = fixture()
 busy.player.casting_spell_id = 1
 assert(not busy.runtime.start(busy.plan()) and busy.clicks == 0)
@@ -158,6 +219,23 @@ unavailable.pulse()
 assert(not unavailable.runtime.status().running and unavailable.runtime.status().error and unavailable.clicks == 1)
 assert(unavailable.messages[1]:match("Window TLO"))
 
+local batchUnavailable = fixture()
+batchUnavailable.useBatch = true
+batchUnavailable.invalidBlocker = 13
+local batchStarted, batchWhy = batchUnavailable.runtime.start(batchUnavailable.plan())
+assert(not batchStarted and batchWhy:match("Window TLO") and batchUnavailable.windowCalls == 0)
+batchUnavailable.invalidBlocker = nil
+batchUnavailable.windows.TradeWnd = true
+batchStarted, batchWhy = batchUnavailable.runtime.start(batchUnavailable.plan())
+assert(not batchStarted and batchWhy:match("trading") and batchUnavailable.clicks == 0)
+batchUnavailable.windows.TradeWnd = false
+assert(batchUnavailable.runtime.start(batchUnavailable.plan()))
+batchUnavailable.pulse()
+batchUnavailable.unavailableWindow = "LootWnd"
+batchUnavailable.pulse()
+assert(batchUnavailable.clicks == 1 and batchUnavailable.runtime.status().error and batchUnavailable.windowCalls == 0)
+assert(batchUnavailable.messages[1]:match("Window TLO"))
+
 local attune = fixture()
 attune.confirmAttune = true
 assert(attune.runtime.start(attune.plan()))
@@ -186,6 +264,7 @@ assert(canceled.runtime.status().error and canceled.messages[1]:match("Character
 
 local configured = fixture()
 configured.configurations = {[1] = "10:0:0:0:0:0", [2] = "20:0:0:0:0:0"}
+configured.gear["i:23:1"] = item(45, "Spare Helmet")
 local augmented = configured.runtime.snapshot()
 assert(augmented.worn[2].configuration == "10:0:0:0:0:0")
 assert(augmented.places["i:23:0"].item.configuration == "20:0:0:0:0:0")
@@ -194,5 +273,41 @@ configured.configurations[2] = "30:0:0:0:0:0"
 configured.revision = configured.revision + 1
 configured.pulse()
 assert(configured.runtime.status().error and configured.clicks == 0)
+local requested = configured.configurationRequests[#configured.configurationRequests]
+assert(requested["i:2"] and requested["i:23:0"] and requested["i:23"] and not requested["i:23:1"],
+  "active reads verify the plan and relevant bag, even when an unrelated wearable is nearby")
+
+local isolated = fixture()
+isolated.gear["i:23:1"] = item(45, "Spare Helmet")
+isolated.configurations = {[1] = "10:0:0:0:0:0", [45] = "40:0:0:0:0:0", [90] = "90:0:0:0:0:0"}
+assert(isolated.runtime.start(isolated.plan()))
+assert(isolated.configurationRequests[#isolated.configurationRequests]["i:23:1"])
+isolated.pulse()
+isolated.shift = true
+isolated.configurations[45] = "41:0:0:0:0:0"
+isolated.revision = isolated.revision + 1
+isolated.pulse()
+local jobRequest = isolated.configurationRequests[#isolated.configurationRequests]
+assert(isolated.runtime.running() and isolated.runtime.status().done == 1 and isolated.clicks == 1)
+assert(jobRequest["i:2"] and jobRequest["i:23"] and not jobRequest["i:23:1"],
+  "a due move skips augments from wearables outside its checked places")
+local view = isolated.runtime.snapshot()
+assert(view.revision == isolated.revision and view.places["i:23:1"].item.configuration == "41:0:0:0:0:0" and
+  isolated.configurationRequests[#isolated.configurationRequests]["i:23:1"],
+  "the display assembles a complete snapshot even when the job has read that revision")
+isolated.shift = false
+isolated.configurations[90] = "91:0:0:0:0:0"
+isolated.revision = isolated.revision + 1
+isolated.pulse()
+assert(isolated.runtime.status().error and isolated.clicks == 1,
+  "a changed fingerprint on a watched parent bag blocks the next move")
+
+local replacedBag = fixture()
+assert(replacedBag.runtime.start(replacedBag.plan()))
+replacedBag.pulse()
+replacedBag.gear["i:23"].serial = "same bag type, different instance"
+replacedBag.revision = replacedBag.revision + 1
+replacedBag.pulse()
+assert(replacedBag.clicks == 1 and replacedBag.runtime.status().error)
 
 print("Suitcase runtime tests passed")

@@ -14,7 +14,11 @@ function M.find(profile, query)
 end
 
 function M.selected(profile)
-  return M.find(profile, "@" .. tostring(profile.selected or 0))
+  local id = profile.selected
+  if not id then return end
+  for index, set in ipairs(profile.sets) do
+    if set.id == id then return set, index end
+  end
 end
 
 function M.read(value)

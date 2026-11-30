@@ -13,15 +13,15 @@ local NAMES = {[0] = "Charm", "Ear 1", "Head", "Face", "Ear 2", "Neck", "Shoulde
   "Wrist 2", "Range", "Hands", "Primary", "Secondary", "Ring 1", "Ring 2", "Chest", "Legs", "Feet",
   "Waist", "Power", "Ammo"}
 
-local owner, key, profile, snapshot, previews
+local BRIDGE_METHODS = {
+  "poll_state", "take_requests", "player_state", "window_state", "window_blocker", "item_configurations",
+  "report_result", "save_profile", "inspect_saved",
+}
+local owner = {}
+local key, profile, snapshot, previews
 local opened, inspected, form, name, editing = false, 2, nil, "", false
 local message, messageError, invalidFile, nextPoll = nil, false, false, 0
-local runtime = Runtime.new(API, ui, {
-  player_state = function() return owner and owner.player_state() end,
-  window_state = function(window) return owner and owner.window_state(window) end,
-  item_configurations = function(places) return owner and owner.item_configurations(places) end,
-  report_result = function(text) if owner then owner.report_result(text) end end,
-})
+local runtime = Runtime.new(API, ui, owner)
 
 local function notice(text, isError)
   message, messageError = text, isError == true
@@ -53,8 +53,10 @@ end
 
 local function preview(set)
   if not snapshot then return nil end
-  previews = previews or {}
-  if not previews[set.id] then previews[set.id] = Plan.plan(snapshot, set.targets) end
+  if not previews or previews.snapshot ~= snapshot then
+    previews = {snapshot = snapshot, source = Plan.prepare(snapshot)}
+  end
+  if not previews[set.id] then previews[set.id] = Plan.plan(snapshot, set.targets, previews.source) end
   return previews[set.id]
 end
 
@@ -80,7 +82,7 @@ local function recordGearIdentities(current, plan, selectedId)
 end
 
 local function equip(set, byCommand)
-  if runtime.status().running then
+  if runtime.running() then
     if byCommand then owner.report_result("A swap is already in progress.") end
     return
   end
@@ -93,12 +95,13 @@ local function equip(set, byCommand)
   elseif plan.changes == 0 then why = set.name .. " is already equipped."
   else
     local ok
-    ok, why = runtime.start(plan, set.name)
+    ok, why = runtime.start(plan, set.name, current)
     if ok then
       if not recordGearIdentities(current, plan, set.id) then
         runtime.cancel("Could not save the verified item identities.")
         return
       end
+      if not snapshot then snapshot = current end
       notice("Equipping " .. set.name .. "…")
       nextPoll = 0
       return
@@ -146,34 +149,69 @@ local function runForm()
   if persist(nextProfile) then form = nil; notice("Saved " .. clean .. ".") end
 end
 
+local function refresh_preview()
+  local current = runtime.snapshot()
+  if current ~= snapshot then snapshot, previews = current, nil end
+end
+
 local function request(query)
-  if query == "" then opened = true; return end
+  if query == "" then
+    if not opened then
+      opened = true
+      if not runtime.running() then refresh_preview() end
+    end
+    return
+  end
   local set = Sets.find(profile, query)
   if not set then owner.report_result("No set named " .. query .. "."); return end
   equip(set, true)
 end
 
+local function clear_scope()
+  runtime.reset()
+  key, profile, snapshot, previews = nil, nil, nil, nil
+  opened, form, inspected, editing = false, nil, 2, false
+  invalidFile = false
+  notice(nil)
+end
+
+local function forget_owner()
+  for _, method in ipairs(BRIDGE_METHODS) do owner[method] = nil end
+end
+
 local function poll(now)
   if now < nextPoll then return end
   nextPoll = now + 0.15
-  local context = owner.profile_state(key)
-  local active = context and context.key
-  if active ~= key then
-    if runtime.status().running then runtime.cancel("Your character or zone changed.") end
-    runtime.reset()
-    key, profile = active, active and Sets.read(context.data)
-    invalidFile = context and context.invalid or false
-    opened, form, inspected, editing = false, nil, 2, false
-    snapshot, previews = nil, nil
+  if not owner.poll_state then
+    local bridge = API.plugins.Get("script:suitcase")
+    if not bridge then return end
+    -- Bound methods resolve the live owner and check permissions again on each call.
+    for _, method in ipairs(BRIDGE_METHODS) do owner[method] = bridge[method] end
+  end
+  local context = owner.poll_state(key)
+  if context == nil then
+    if key then clear_scope() end
+    forget_owner()
+    return
+  end
+  local requests
+  if context == 0 or (type(context) == "table" and context.key) then
+    if runtime.running() then runtime.cancel("Your character or zone changed.") end
+    if key then clear_scope() end
+    if context == 0 then return end
+    key, profile = context.key, Sets.read(context.data)
+    invalidFile = context.invalid or false
     notice(invalidFile and "Could not read this character's saved sets." or nil, invalidFile)
+    -- Keep full profiles and the queued commands within their separate bridge budgets.
+    requests = owner.take_requests(key)
+  elseif type(context) == "table" then
+    requests = context.requests
   end
   if not key then return end
-  if not runtime.status().running then
-    local current = runtime.snapshot()
-    if not current or not snapshot or current.revision ~= snapshot.revision then previews = nil end
-    snapshot = current
+  if opened and not runtime.running() then refresh_preview() end
+  if requests then
+    for _, query in ipairs(requests) do request(query) end
   end
-  for _, query in ipairs(owner.take_requests(key) or {}) do request(query) end
 end
 
 local function paint(x, y, w, h, c, alpha, radius)
@@ -199,13 +237,21 @@ local function problem(row)
   return row and (row.status == "missing" or row.status == "ambiguous" or row.status == "unverified" or row.status == "blocked")
 end
 
+local ICON_OPTIONS = {radius = 4}
+local EMPTY = {}
+local SLOT_HITS, ROW_HITS = {}, {}
+for slot = 0, 22 do
+  SLOT_HITS[slot] = "##suitcase-slot" .. slot
+  ROW_HITS[slot] = "##suitcase-row" .. slot
+end
+
 local function gearIcon(x, y, size, row, s)
   local saved = row and row.target
   local item = type(saved) == "table" and saved or nil
   local red = problem(row)
   local tex, u0, v0, u1, v1
   if item and item.icon and item.icon > 0 then tex, u0, v0, u1, v1 = API.assets.ItemIcon(item.icon) end
-  T.Icon(x, y, size, s, not red and tex or nil, u0, v0, u1, v1, red and C.danger or nil, {radius = 4})
+  T.Icon(x, y, size, s, not red and tex or nil, u0, v0, u1, v1, red and C.danger or nil, ICON_OPTIONS)
   if red and tex then
     local inset = 1.5 * s
     ui.DrawImage(tex, x + inset, y + inset, x + size - inset, y + size - inset, u0, v0, u1, v1, 1, 0.38, 0.42, 1)
@@ -215,7 +261,15 @@ end
 local function itemName(row)
   if not row or row.target == nil then return "Leave unchanged" end
   if row.target == false then return "Empty slot" end
-  return row.target.name or ("Item #" .. row.target.id)
+  if not row.itemLabel then row.itemLabel = row.target.name or ("Item #" .. row.target.id) end
+  return row.itemLabel
+end
+
+local function sourceLocation(source)
+  if not source then return "Carried" end
+  if source.where == "worn" then return "Worn in " .. (NAMES[source.slot] or "another slot") end
+  return source.sub and source.sub >= 0 and string.format("Bag %d, slot %d", source.slot - 22, source.sub + 1)
+    or "Inventory slot " .. (source.slot - 22)
 end
 
 local function location(row)
@@ -227,11 +281,8 @@ local function location(row)
   if row.status == "unverified" then return "Item copy needs checking" end
   if row.status == "blocked" then return row.problem or "Blocked" end
   if row.target == false then return "Stow worn item" end
-  local source = row.source
-  if not source then return "Carried" end
-  if source.where == "worn" then return "Worn in " .. (NAMES[source.slot] or "another slot") end
-  return source.sub and source.sub >= 0 and string.format("Bag %d, slot %d", source.slot - 22, source.sub + 1)
-    or "Inventory slot " .. (source.slot - 22)
+  if not row.locationLabel then row.locationLabel = sourceLocation(row.source) end
+  return row.locationLabel
 end
 
 local function takeInspectionClick()
@@ -242,28 +293,36 @@ local function inspectSource(source)
   return pcall(API.inventory.ClickSlot, source.slot, source.sub, "rightheld")
 end
 
-local function itemHelp(row, label)
+local function itemHelp(row, slotName)
   if not ui.IsItemHovered() then return end
   local target = row and row.target
-  if type(target) == "table" then
-    if ui.IsItemClicked(ui.Mouse.Right) then
-      takeInspectionClick()
-      -- Re-resolve against the current inventory so a moved item never inspects the contents of its old slot.
-      local current = runtime.snapshot(true)
-      if not current then return notice("Inventory is unavailable.", true) end
-      local source = Plan.resolve(current.rows, target, row.slot)
-      local ok, openedItem
-      if source then
-        ok, openedItem = inspectSource(source)
-      else
-        ok, openedItem = pcall(owner.inspect_saved, target.id, target.configuration)
-      end
-      if not ok or not openedItem then notice("Hailstone could not inspect this item.", true) end
-      return
+  local inspectable = type(target) == "table"
+  if inspectable and ui.IsItemClicked(ui.Mouse.Right) then
+    takeInspectionClick()
+    -- Re-resolve against the current inventory so a moved item never inspects the contents of its old slot.
+    local current = runtime.snapshot(true)
+    if not current then return notice("Inventory is unavailable.", true) end
+    local source = Plan.resolve(current.rows, target, row.slot)
+    local ok, openedItem
+    if source then
+      ok, openedItem = inspectSource(source)
+    else
+      ok, openedItem = pcall(owner.inspect_saved, target.id, target.configuration)
     end
-    label = label .. (row.source and "\nRight-click to inspect" or "\nRight-click for saved item stats")
+    if not ok or not openedItem then notice("Hailstone could not inspect this item.", true) end
+    return
   end
-  if not ui.IsMouseDown(ui.Mouse.Right) then ui.SetTooltip(label) end
+  if ui.IsMouseDown(ui.Mouse.Right) then return end
+  local cacheKey = slotName and "tileTooltip" or "listTooltip"
+  local label = row and row[cacheKey]
+  if not label then
+    label = (slotName and slotName .. "\n" or "") .. itemName(row) .. "\n" .. location(row)
+    if inspectable then
+      label = label .. (row.source and "\nRight-click to inspect" or "\nRight-click for saved item stats")
+    end
+    if row then row[cacheKey] = label end
+  end
+  ui.SetTooltip(label)
 end
 
 local function tile(slot, row, x, y, width, height, weapon, font, s)
@@ -283,9 +342,9 @@ local function tile(slot, row, x, y, width, height, weapon, font, s)
       text(tx, y + 15 * s, label, tw, C.danger, T.font.tiny)
     end
   end
-  if T.Hit("##suitcase-slot" .. slot, x, y, x + width, y + height) then inspected = slot end
+  if T.Hit(SLOT_HITS[slot], x, y, x + width, y + height) then inspected = slot end
   T.HoverFx(x, y, x + width, y + height, s, 5)
-  itemHelp(row, NAMES[slot] .. "\n" .. itemName(row) .. "\n" .. location(row))
+  itemHelp(row, NAMES[slot])
 end
 
 local function mannequin(x, y, w, s)
@@ -304,15 +363,25 @@ local function mannequin(x, y, w, s)
   line(0, 84, -8, 109); line(0, 84, 8, 109)
 end
 
+-- Keep one row of overlap for partial rows and the child's padding.
+local function visibleRows(count, rowHeight, headerHeight)
+  local scroll = ui.GetScrollY() - headerHeight
+  local _, height = ui.GetWindowSize()
+  return math.max(1, math.floor(scroll / rowHeight)), math.min(count, math.ceil((scroll + height) / rowHeight) + 1)
+end
+
 local function inventory(plan, width, s)
   local x, y = ui.GetCursorScreenPos()
-  local rows = plan and plan.slots or {}
+  local rows = plan and plan.slots or EMPTY
   local col = math.floor(width * .30)
   local font, step = T.font.small, 36 * s
-  for index, slot in ipairs(ARMOR) do
+  local first, last = visibleRows(#ARMOR, step, 0)
+  for index = first, last do
+    local slot = ARMOR[index]
     tile(slot, rows[slot], x, y + (index - 1) * step, col, step - 3 * s, false, font, s)
   end
-  for index, slot in ipairs(ACCESSORIES) do
+  for index = first, last do
+    local slot = ACCESSORIES[index]
     tile(slot, rows[slot], x + width - col, y + (index - 1) * step, col, step - 3 * s, false, font, s)
   end
   local inset, center = x + col + 8 * s, width - col * 2 - 16 * s
@@ -323,8 +392,11 @@ local function inventory(plan, width, s)
   text(inset, y + 237 * s, location(row), center, problem(row) and C.danger or C.muted, T.font.small, "center")
   local gap = 4 * s
   local wy, ww = y + #ARMOR * step + 3 * s, (width - (#WEAPONS - 1) * gap) / #WEAPONS
-  for index, slot in ipairs(WEAPONS) do
-    tile(slot, rows[slot], x + (index - 1) * (ww + gap), wy, ww, 46 * s, true, T.font.tiny, s)
+  local firstWeapon, lastWeapon = visibleRows(1, 46 * s, wy - y)
+  if firstWeapon <= lastWeapon then
+    for index, slot in ipairs(WEAPONS) do
+      tile(slot, rows[slot], x + (index - 1) * (ww + gap), wy, ww, 46 * s, true, T.font.tiny, s)
+    end
   end
   blank(x, y, width, #ARMOR * step + 51 * s)
 end
@@ -335,46 +407,60 @@ local function listView(plan, width, s)
   text(x + 5 * s, y + 3 * s, "Slot", slotWidth - 8 * s, C.muted, T.font.small)
   text(x + slotWidth, y + 3 * s, "Saved item", width - slotWidth - locWidth, C.muted, T.font.small)
   text(x + width - locWidth, y + 3 * s, "Location", locWidth - 4 * s, C.muted, T.font.small)
-  local ry, step = y + 24 * s, 30 * s
-  for slot = 0, 22 do
-    local row = plan and plan.slots[slot]
-    if row and row.target ~= nil and (row.target ~= false or row.current) then
-      if problem(row) then paint(x, ry, width, step, C.danger, .13, 4 * s) end
-      ui.DrawLine(x, ry, x + width, ry, C.ink[1], C.ink[2], C.ink[3], .14, 1)
-      local color = problem(row) and C.danger or C.text
-      local ty = ry + 8 * s
-      text(x + 5 * s, ty, NAMES[slot], slotWidth - 8 * s, C.muted, T.font.small)
-      gearIcon(x + slotWidth, ry + 3 * s, 24 * s, row, s)
-      text(x + slotWidth + 30 * s, ty, itemName(row), width - slotWidth - locWidth - 34 * s, color, T.font.small)
-      text(x + width - locWidth, ty, location(row), locWidth - 4 * s, problem(row) and C.danger or C.muted, T.font.small)
-      if T.Hit("##suitcase-row" .. slot, x, ry, x + width, ry + step) then inspected = slot end
-      itemHelp(row, itemName(row) .. "\n" .. location(row))
-      ry = ry + step
+  if plan and not plan.listRows then
+    plan.listRows = {}
+    for slot = 0, 22 do
+      local row = plan.slots[slot]
+      if row and row.target ~= nil and (row.target ~= false or row.current) then
+        plan.listRows[#plan.listRows + 1] = row
+      end
     end
   end
-  blank(x, y, width, ry - y)
+  local rows = plan and plan.listRows or EMPTY
+  local header, step = 24 * s, 30 * s
+  local first, last = visibleRows(#rows, step, header)
+  for index = first, last do
+    local row = rows[index]
+    local slot, ry = row.slot, y + header + (index - 1) * step
+    local red = problem(row)
+    if red then paint(x, ry, width, step, C.danger, .13, 4 * s) end
+    ui.DrawLine(x, ry, x + width, ry, C.ink[1], C.ink[2], C.ink[3], .14, 1)
+    local ty = ry + 8 * s
+    text(x + 5 * s, ty, NAMES[slot], slotWidth - 8 * s, C.muted, T.font.small)
+    gearIcon(x + slotWidth, ry + 3 * s, 24 * s, row, s)
+    text(x + slotWidth + 30 * s, ty, itemName(row), width - slotWidth - locWidth - 34 * s, red and C.danger or C.text, T.font.small)
+    text(x + width - locWidth, ty, location(row), locWidth - 4 * s, red and C.danger or C.muted, T.font.small)
+    if T.Hit(ROW_HITS[slot], x, ry, x + width, ry + step) then inspected = slot end
+    itemHelp(row)
+  end
+  blank(x, y, width, header + #rows * step)
 end
 
 local function sidebar(width, height, running, s)
   ui.BeginChild("##suitcase-sets", width, height, false)
   local x, y = ui.GetCursorScreenPos()
   local inside = ui.GetContentRegionAvail()
-  local ry = y
-  if #profile.sets == 0 then text(x + 6 * s, ry + 5 * s, "No saved sets", inside - 10 * s, C.muted, T.font.small) end
-  for _, set in ipairs(profile.sets) do
+  local sets = profile.sets
+  if #sets == 0 then text(x + 6 * s, y + 5 * s, "No saved sets", inside - 10 * s, C.muted, T.font.small) end
+  local step = 47 * s
+  local first, last = visibleRows(#sets, step, 0)
+  for index = first, last do
+    local set, ry = sets[index], y + (index - 1) * step
     local selected = set.id == profile.selected
     local data = preview(set)
-    local label = not data and "Inventory unavailable" or data.blocked and "Blocked" or
-      data.changes == 0 and "Equipped" or ("%d change%s"):format(data.changes, data.changes == 1 and "" or "s")
+    if data and not data.sidebarLabel then
+      data.sidebarLabel = data.blocked and "Blocked" or data.changes == 0 and "Equipped"
+        or ("%d change%s"):format(data.changes, data.changes == 1 and "" or "s")
+    end
+    local label = data and data.sidebarLabel or "Inventory unavailable"
     paint(x, ry, inside - 2 * s, 43 * s, selected and C.accent or C.inset, selected and .20 or .65, 5 * s)
     if selected then edge(x, ry, inside - 2 * s, 43 * s, C.accent, .65, 5 * s) end
     text(x + 7 * s, ry + 5 * s, set.name, inside - 14 * s, C.text, T.font.normal)
     text(x + 7 * s, ry + 24 * s, label, inside - 14 * s, data and data.blocked and C.danger or C.muted, T.font.tiny)
     if T.Hit("##suitcase-set" .. set.id, x, ry, x + inside - 2 * s, ry + 43 * s) and not running then selectSet(set) end
     if ui.IsItemHovered() then ui.SetTooltip(set.name .. "\n" .. label) end
-    ry = ry + 47 * s
   end
-  blank(x, y, inside - 2 * s, math.max(25 * s, ry - y))
+  blank(x, y, inside - 2 * s, math.max(25 * s, #sets * step))
   ui.EndChild()
 end
 
@@ -400,10 +486,10 @@ local function chooseCopy(target, s)
   ui.SetNextItemWidth(126 * s)
   if not ui.BeginCombo("##suitcase-copy", "Choose Copy") then return end
   local found = false
-  for _, entry in ipairs(snapshot and snapshot.rows or {}) do
+  for _, entry in ipairs(snapshot and snapshot.rows or EMPTY) do
     if entry.item.id == target.id then
       found = true
-      local choose = ui.Selectable(location({source = entry}) .. "##" .. entry.place)
+      local choose = ui.Selectable(sourceLocation(entry) .. "##" .. entry.place)
       local inspect = ui.IsItemClicked(ui.Mouse.Right)
       if inspect then takeInspectionClick() end
       if choose or inspect then
@@ -426,17 +512,27 @@ local function chooseCopy(target, s)
   ui.EndCombo()
 end
 
+local LAYOUTS = {"inventory", "list"}
+local ENABLED = {[false] = {enabled = false}, [true] = {enabled = true}}
+local PRIMARY = {[false] = {primary = false}, [true] = {primary = true}}
+local EQUIP = {[false] = {enabled = false, primary = true}, [true] = {enabled = true, primary = true}}
+local hotkeyTip = "Put the set on your cursor for your normal hotbar"
+local HOTKEY = {[false] = {enabled = false, tooltip = hotkeyTip}, [true] = {enabled = true, tooltip = hotkeyTip}}
+local moveDone, moveTotal, moveLabel
+
 local function drawDetails(selected, height, status, s)
   local plan = selected and preview(selected)
   local width = ui.GetContentRegionAvail()
   local x, y = ui.GetCursorScreenPos()
   if selected then text(x, y + s, selected.name, width - 150 * s, C.text, T.font.large) end
-  local summary = plan and ("%d slot%s to change"):format(plan.changes, plan.changes == 1 and "" or "s") or ""
-  text(x, y + 25 * s, summary, width - 150 * s, C.muted, T.font.small)
-  for index, layout in ipairs({"inventory", "list"}) do
+  if plan and not plan.summary then
+    plan.summary = ("%d slot%s to change"):format(plan.changes, plan.changes == 1 and "" or "s")
+  end
+  text(x, y + 25 * s, plan and plan.summary or "", width - 150 * s, C.muted, T.font.small)
+  for index, layout in ipairs(LAYOUTS) do
     local bx = x + width - (136 - (index - 1) * 76) * s
     if T.Button("##suitcase-" .. layout, bx, y + 3 * s, bx + (index == 1 and 71 or 60) * s, y + 30 * s, s,
-        layout == "inventory" and "Inventory" or "List", {primary = profile.layout == layout}) and profile.layout ~= layout then
+        layout == "inventory" and "Inventory" or "List", PRIMARY[profile.layout == layout]) and profile.layout ~= layout then
       local nextProfile = Sets.copy(profile)
       nextProfile.layout = layout
       persist(nextProfile)
@@ -456,7 +552,11 @@ local function drawDetails(selected, height, status, s)
   local detail = message or (plan and plan.blocked and plan.problem)
     or (plan and (plan.changes == 0 and "Set equipped" or "Ready to swap")) or "Inventory unavailable"
   if running then
-    detail = status.paused and status.message or ("Swapping · %d / %d moves"):format(status.done, status.total)
+    if moveDone ~= status.done or moveTotal ~= status.total then
+      moveDone, moveTotal = status.done, status.total
+      moveLabel = ("Swapping · %d / %d moves"):format(moveDone, moveTotal)
+    end
+    detail = status.paused and status.message or moveLabel
   end
   local sx, sy = ui.GetCursorScreenPos()
   local color = (messageError or (plan and plan.blocked)) and C.danger or C.muted
@@ -465,16 +565,16 @@ local function drawDetails(selected, height, status, s)
   if ui.IsItemHovered() then ui.SetTooltip(detail) end
   local bx, by = ui.GetCursorScreenPos()
   if T.Button("##suitcase-edit", bx, by, bx + 83 * s, by + 26 * s, s, editing and "Done Editing" or "Edit Set",
-      {enabled = not running}) then editing, form = not editing, nil end
+      ENABLED[not running]) then editing, form = not editing, nil end
   local hx = bx + width - 193 * s
   if T.Button("##suitcase-hotkey", hx, by, hx + 100 * s, by + 26 * s, s, "Make Hotkey",
-      {enabled = not running, tooltip = "Put the set on your cursor for your normal hotbar"}) then
+      HOTKEY[not running]) then
     local called, ok, why = pcall(Sets.make_hotkey, selected, API)
     if not called then ok, why = false, "Hailstone did not allow hotkey creation." end
     notice(ok and "Click a slot on your hotbar to place it." or why, not ok)
   end
   if T.Button("##suitcase-equip", bx + width - 87 * s, by, bx + width, by + 26 * s, s, running and "Stop Swap" or "Equip Set",
-      {primary = true, enabled = running or (plan and not plan.blocked and plan.changes ~= 0) == true}) then
+      EQUIP[running or (plan and not plan.blocked and plan.changes ~= 0) == true]) then
     if running then
       runtime.cancel()
       notice(runtime.status().message, true)
@@ -513,14 +613,20 @@ local DIALOG = {
   keepTitle = true,
   size = function() return 683, 605 end,
   resizable = {525, 450},
-  onClose = function() opened = false end,
+  onClose = function()
+    opened = false
+    if not runtime.running() then
+      snapshot, previews = nil, nil
+      runtime.release_snapshot()
+    end
+  end,
 }
 
 local function drawWindow(x, y, s, status)
   local width = ui.GetContentRegionAvail()
   text(x, y + 2 * s, "Equipment Sets", width - 130 * s, C.text, T.font.large)
   if T.Button("##suitcase-save", x + width - 116 * s, y, x + width, y + 27 * s, s, "Save Equipped",
-      {enabled = snapshot ~= nil and not status.running}) then form, name = "save", "" end
+       ENABLED[snapshot ~= nil and not status.running]) then form, name = "save", "" end
   blank(x, y, width, 34 * s)
   drawForm(Sets.selected(profile), status.running, s)
   local _, height = ui.GetContentRegionAvail()
@@ -532,22 +638,32 @@ local function drawWindow(x, y, s, status)
   ui.EndChild()
 end
 
+local function draw_dialog(x, y, _, _, scale)
+  drawWindow(x, y, scale, runtime.status())
+end
+
 ui.window("Suitcase", function()
-  owner = API.plugins.Get("script:suitcase")
-  if not owner or not API.session.InGame() then
-    if key then runtime.reset() end
-    key, profile, snapshot, previews, opened, nextPoll = nil, nil, nil, nil, false, 0
+  if not API.session.InGame() then
+    if key then clear_scope() end
+    if owner.poll_state then forget_owner() end
+    nextPoll = 0
     return
   end
   poll(ui.GetTime())
-  local wasRunning = runtime.status().running
-  runtime.pulse()
-  local status = runtime.status()
-  if wasRunning and not status.running then
-    notice(status.message, status.error)
-    snapshot, previews = runtime.snapshot(), nil
-    nextPoll = 0
+  if runtime.running() then
+    runtime.pulse()
+    if not runtime.running() then
+      local status = runtime.status()
+      notice(status.message, status.error)
+      if opened then
+        refresh_preview()
+      else
+        snapshot, previews = nil, nil
+        runtime.release_snapshot()
+      end
+      nextPoll = 0
+    end
   end
   if not opened or not profile then return end
-  hud.Dialog("SuitcaseWnd", "Suitcase", DIALOG, function(x, y, _, _, s) drawWindow(x, y, s, status) end)
+  hud.Dialog("SuitcaseWnd", "Suitcase", DIALOG, draw_dialog)
 end)

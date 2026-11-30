@@ -325,4 +325,27 @@ do
   assert(after["i:23"] == oldChest and after["i:24:1"] == oldHat)
 end
 
+do
+  local first = item(18, "ExactFirst", {15, 16})
+  local second = item(18, "ExactSecond", {15, 16})
+  local stale = row(24, second)
+  stale.stale = true
+  local bank = {item = second, where = "bank", slot = 0, sub = -1, place = "b:0"}
+  local snap = snapshot({row(15, first), row(16, second), stale, bank})
+  local prepared = P.prepare(snap)
+  local swap = {[15] = P.capture(second), [16] = P.capture(first)}
+  local plan = P.plan(snap, swap, prepared)
+  assert(not plan.blocked and plan.changes == 2)
+  local after, cursor = apply(plan, snap)
+  assert(after["i:15"] == second and after["i:16"] == first and not cursor)
+  local already = P.plan(snap, {[15] = P.capture(first), [16] = P.capture(second)}, prepared)
+  assert(not already.blocked and already.changes == 0)
+  assert(already.slots[15].source.item == first and already.slots[16].source.item == second)
+  local again = P.plan(snap, swap, prepared)
+  assert(not again.blocked and #again.steps == #plan.steps)
+  for index, step in ipairs(plan.steps) do
+    assert(again.steps[index].place == step.place and again.steps[index].after == step.after)
+  end
+end
+
 print("Suitcase planner passed identity, corpse recovery, bag fit, hand order, cursor cycles, full stacks, and retry")
