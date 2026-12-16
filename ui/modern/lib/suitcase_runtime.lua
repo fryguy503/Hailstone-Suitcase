@@ -48,6 +48,8 @@ end
 
 function Runtime.new(api, ui, owner)
   local inventory, windows = api.inventory, api.windows
+  -- Shown also claims the dialog for this frame, even when a mismatch leaves it open for the player.
+  local visible = api.Supports and api.Supports("windows", "PeekShown") and windows.PeekShown or windows.Shown
   local instance, job, cached = {}, nil, nil
   local result = {running = false, done = 0, total = 0}
 
@@ -237,7 +239,7 @@ function Runtime.new(api, ui, owner)
   local function acceptWholeStack(step)
     -- ClickSlot opens QuantityWnd for a stack with no modifiers. Accept only the dialog
     -- opened by this click, after matching its minimum, maximum, and selected amount.
-    if not windows.Shown(QUANTITY_WINDOW) then return false end
+    if not visible(QUANTITY_WINDOW) then return false end
     local _, _, value, count = windows.ChildState(QUANTITY_WINDOW, "QTYW_Slider")
     local text = windows.Text(QUANTITY_WINDOW, "QTYW_SliderInput")
     local amount = tonumber(text)

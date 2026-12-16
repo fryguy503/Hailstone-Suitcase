@@ -21,11 +21,13 @@ Click **Make Hotkey** to put a regular Hailstone social on your cursor, then pla
 
 ## Swapping gear
 
-Suitcase checks that the required pieces are equipped or carried, that it can resolve the right copy, and that displaced gear has room. It reuses the incoming item’s old bag slot where possible. Bring banked gear into your carried inventory before equipping the set. On older builds with less information about bags, free general inventory space can help when Suitcase can’t prove a bag will accept an outgoing item.
+Suitcase checks that the required pieces are equipped or carried, that it can resolve the right copy, and that displaced gear has room. It reuses the incoming item’s old bag slot where possible. Bring banked gear into your carried inventory before equipping the set. On builds with limited bag information, including upstream Hailstone `a8600167`, free general inventory space can help when Suitcase can’t prove a bag will accept an outgoing item.
 
 Corpse looting can give gear new instance IDs. Suitcase can recover a unique copy when the item ID, all six augment slots, and attunement match the saved item. It keeps the original ID and remembers the verified replacement for future swaps. Use **Choose Copy** when more than one copy matches or the saved information is incomplete.
 
 The game processes inventory moves individually. Keep your cursor clear and finish casting, trading, looting, or other inventory jobs before starting. Suitcase stops if state changes unexpectedly and reports partial progress. Use the regular inventory to finish placing anything that remains on your cursor.
+
+For a full stack, Suitcase checks the quantity dialog before accepting it. An unexpected quantity stops the swap. On Hailstone UI API 1.27 the check leaves the stock dialog visible for you to review. Older builds use the original visibility check.
 
 ## Build and test
 

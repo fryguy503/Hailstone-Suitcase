@@ -97,7 +97,10 @@ local modules = {hud = hud, suitcase_plan = measuredPlan, suitcase_sets = Sets,
   suitcase_runtime = {new = function() return runtime end}}
 local env = setmetatable({ui = ui, hs = {UI = API}, dofile = function(path)
   return assert(modules[path:match("^lib/(.-)%.lua$")])
-end}, {__index = _G})
+end}, {__index = function(_, name)
+  assert(name ~= "eq", "the current host only provides hs.UI")
+  return _G[name]
+end})
 assert(loadfile("ui/modern/suitcase.lua", "t", env))()
 
 local function draw()

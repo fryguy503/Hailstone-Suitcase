@@ -12,7 +12,7 @@ local function item(id, name, extra)
   return result
 end
 
-local function fixture()
+local function fixture(peek)
   local f = {time = 1, revision = 1, messages = {}, windows = {}, clicks = 0,
     snapshotReads = 0, cursorReads = 0, blockerCalls = 0, windowCalls = 0, configurationRequests = {},
     player = {name = "Tester", zone_id = 1, spawn_id = 100, cur_hp = 100, in_zone = true},
@@ -81,6 +81,13 @@ local function fixture()
       end,
     },
   }
+  if peek then
+    api.Supports = function(module, member) return module == "windows" and member == "PeekShown" end
+    inventory.CanPlace = nil -- Optional extension absent on upstream Hailstone.
+    api.windows.PeekShown = api.windows.Shown
+    api.windows.Shown = function() error("Suitcase must not claim QuantityWnd") end
+    api.windows.Text = function() return f.quantityText or tostring(f.quantity[3]) end
+  end
   f.runtime = Runtime.new(api, {
     GetTime = function() return f.time end,
     GetIO = function() return {shift = f.shift} end,
@@ -145,6 +152,12 @@ assert(complete.clicks == 3 and complete.gear["i:2"].name == "New Helmet")
 assert(complete.gear["i:23:0"].name == "Old Helmet" and not complete.gear["i:33"])
 assert(not complete.runtime.status().running and complete.runtime.status().done == 3)
 assert(complete.messages[1] == "Equipped Test Set.")
+
+local upstream = fixture(true)
+assert(upstream.runtime.start(upstream.plan()))
+upstream.pulse(4)
+assert(upstream.gear["i:23:0"].name == "Old Helmet" and upstream.gear["i:2"].name == "New Helmet")
+assert(not upstream.runtime.status().error and not upstream.runtime.running())
 
 local batched = fixture()
 batched.useBatch = true
@@ -248,6 +261,19 @@ ammo.gear["i:23:1"] = item(7, "Arrows", {count = 100, type = 27, stackable = tru
 assert(ammo.runtime.start(ammo.plan({[22] = Plan.capture(ammo.gear["i:23:1"])})))
 ammo.pulse(3)
 assert(ammo.gear["i:22"].count == 100 and not ammo.windows.QuantityWnd and not ammo.runtime.status().error)
+
+for _, mismatch in ipairs({false, true}) do
+  local stack = fixture(true)
+  stack.gear["i:23:1"] = item(7, "Arrows", {count = 100, type = 27, stackable = true, equipSlots = 1 << 22})
+  stack.quantityText = mismatch and "99" or "100"
+  assert(stack.runtime.start(stack.plan({[22] = Plan.capture(stack.gear["i:23:1"])})))
+  stack.pulse(3)
+  if mismatch then
+    assert(stack.runtime.status().error and stack.windows.QuantityWnd and not stack.gear["i:22"])
+  else
+    assert(stack.gear["i:22"].count == 100 and not stack.windows.QuantityWnd and not stack.runtime.status().error)
+  end
+end
 
 local zone = fixture()
 assert(zone.runtime.start(zone.plan()))
